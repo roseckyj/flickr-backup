@@ -114,6 +114,24 @@ def safe_name(name):
     return name or "untitled"
 
 
+def photo_filename(position, photo_id):
+    return f"{position:05d}-{photo_id}.jpg"
+
+
+def find_existing(album_dir, photo_id, state, key, target):
+    """Return an already downloaded file for photo_id, whatever its naming scheme."""
+    candidates = [target]
+    recorded = state.get(key)
+    if recorded:
+        candidates.append(Path(recorded))
+    candidates.append(album_dir / f"{photo_id}.jpg")
+    candidates.extend(sorted(album_dir.glob(f"*-{photo_id}.jpg")))
+    for candidate in candidates:
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+    return None
+
+
 def load_state():
     try:
         return json.loads(STATE_FILE.read_text())
@@ -198,17 +216,31 @@ def download(url, target):
 def _sync_once():
     user_id = owner_id()
     state = load_state()
-    total = downloaded = skipped = failed = 0
+    total = downloaded = skipped = failed = renamed = 0
     for album in albums(user_id):
         album_dir = OUTPUT_DIR / safe_name(album["title"]["_content"])
-        for photo in album_photos(user_id, album["id"]):
+        for position, photo in enumerate(album_photos(user_id, album["id"]), start=1):
             total += 1
             url = photo.get("url_o")
             if not url:
                 continue
-            target = album_dir / f"{photo['id']}.jpg"
+            target = album_dir / photo_filename(position, photo["id"])
             key = f"{album['id']}:{photo['id']}"
-            if target.is_file() and target.stat().st_size > 0 and state.get(key) == str(target):
+            existing = find_existing(album_dir, photo["id"], state, key, target)
+            if existing is not None:
+                if existing != target:
+                    try:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(existing, target)
+                        renamed += 1
+                        print(f"renamed {existing} -> {target}", flush=True)
+                    except OSError as error:
+                        failed += 1
+                        print(f"failed to rename {existing}: {error}", file=sys.stderr, flush=True)
+                        continue
+                if state.get(key) != str(target):
+                    state[key] = str(target)
+                    save_state(state)
                 skipped += 1
                 continue
             try:
@@ -221,7 +253,10 @@ def _sync_once():
             except Exception as error:
                 failed += 1
                 print(f"failed {photo['id']}: {error}", file=sys.stderr, flush=True)
-    print(f"sync complete: {downloaded} downloaded, {skipped} skipped, {failed} failed, {total} photos")
+    print(
+        f"sync complete: {downloaded} downloaded, {skipped} skipped, {renamed} renamed, "
+        f"{failed} failed, {total} photos"
+    )
     return 1 if failed else 0
 
 
